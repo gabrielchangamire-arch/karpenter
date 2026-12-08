@@ -743,6 +743,59 @@ var _ = Describe("BuildDisruptionBudgetMapping", func() {
 		// inform cluster state about nodes and nodeclaims
 		ExpectMakeNodesAndNodeClaimsInitializedAndStateUpdated(ctx, env.Client, env.Clock, nodeStateController, nodeClaimStateController, nodes, nodeClaims)
 	})
+	// kubernetes-sigs/karpenter#1691: reproduces the reporter's budgets. Reasons must be respected: a node that is
+	// already disrupting consumes every reason's budget, but only a reason whose own budget is 0 is "blocked".
+	Context("Budgets with reasons (#1691)", func() {
+		blockedMsg := func(reason v1.DisruptionReason) string {
+			return fmt.Sprintf("No allowed disruptions for disruption reason %s due to blocking budget", reason)
+		}
+		BeforeEach(func() {
+			nodePool.Spec.Disruption.Budgets = []v1.Budget{
+				{Nodes: "2"},
+				{Nodes: "1", Schedule: lo.ToPtr("0 7 * * *"), Duration: &metav1.Duration{Duration: 20 * time.Hour},
+					Reasons: []v1.DisruptionReason{v1.DisruptionReasonEmpty, v1.DisruptionReasonDrifted}},
+				{Nodes: "0", Schedule: lo.ToPtr("0 7 * * *"), Duration: &metav1.Duration{Duration: 20 * time.Hour},
+					Reasons: []v1.DisruptionReason{v1.DisruptionReasonUnderutilized}},
+			}
+			ExpectApplied(ctx, env.Client, nodePool)
+		})
+		budgetFor := func(reason v1.DisruptionReason) int {
+			budgets, err := disruption.BuildDisruptionBudgetMapping(ctx, cluster, env.Clock, env.Client, cloudProvider, recorder, reason)
+			Expect(err).To(Succeed())
+			return budgets[nodePool.Name]
+		}
+		It("should apply per-reason budgets inside the scheduled window", func() {
+			env.Clock.SetTime(time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC))
+			Expect(budgetFor(v1.DisruptionReasonEmpty)).To(Equal(1))
+			Expect(budgetFor(v1.DisruptionReasonDrifted)).To(Equal(1))
+			Expect(budgetFor(v1.DisruptionReasonUnderutilized)).To(Equal(0))
+			Expect(recorder.DetectedEvent(blockedMsg(v1.DisruptionReasonUnderutilized))).To(BeTrue())
+			Expect(recorder.DetectedEvent(blockedMsg(v1.DisruptionReasonEmpty))).To(BeFalse())
+			Expect(recorder.DetectedEvent(blockedMsg(v1.DisruptionReasonDrifted))).To(BeFalse())
+		})
+		It("should fall back to the reason-agnostic budget outside the scheduled window", func() {
+			env.Clock.SetTime(time.Date(2026, 1, 1, 5, 0, 0, 0, time.UTC))
+			for _, reason := range []v1.DisruptionReason{v1.DisruptionReasonEmpty, v1.DisruptionReasonDrifted, v1.DisruptionReasonUnderutilized} {
+				Expect(budgetFor(reason)).To(Equal(2))
+				Expect(recorder.DetectedEvent(blockedMsg(reason))).To(BeFalse())
+			}
+		})
+		It("should not report Empty/Drifted as blocked by budget when an in-flight disruption consumes their budget", func() {
+			env.Clock.SetTime(time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC))
+			ExpectMakeNodesNotReady(ctx, env.Client, env.Clock, nodes[0])
+			ExpectReconcileSucceeded(ctx, nodeStateController, client.ObjectKeyFromObject(nodes[0]))
+			ExpectReconcileSucceeded(ctx, nodeClaimStateController, client.ObjectKeyFromObject(nodeClaims[0]))
+			// One NotReady node consumes the 1-node Empty/Drifted budget, so nothing more may be disrupted...
+			Expect(budgetFor(v1.DisruptionReasonEmpty)).To(Equal(0))
+			Expect(budgetFor(v1.DisruptionReasonDrifted)).To(Equal(0))
+			Expect(budgetFor(v1.DisruptionReasonUnderutilized)).To(Equal(0))
+			// ...but only Underutilized is configured to be blocked. On v1.0.x this published the "blocking budget"
+			// event for all three reasons, which is what #1691 reported.
+			Expect(recorder.DetectedEvent(blockedMsg(v1.DisruptionReasonUnderutilized))).To(BeTrue())
+			Expect(recorder.DetectedEvent(blockedMsg(v1.DisruptionReasonEmpty))).To(BeFalse())
+			Expect(recorder.DetectedEvent(blockedMsg(v1.DisruptionReasonDrifted))).To(BeFalse())
+		})
+	})
 	It("should not consider nodes that are not managed as part of disruption count", func() {
 		nodePool.Spec.Disruption.Budgets = []v1.Budget{{Nodes: "100%"}}
 		ExpectApplied(ctx, env.Client, nodePool)
